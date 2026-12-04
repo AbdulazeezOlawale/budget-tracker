@@ -1,56 +1,50 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://shieldcn.dev/header/graph.svg?title=Budget+Tracker&subtitle=Personal+finance+REST+API+%C2%B7+Spring+Boot+4+%C2%B7+Java+21+%C2%B7+PostgreSQL&logo=java&align=left&mode=dark" />
-    <img alt="Budget Tracker — Personal finance REST API" src="https://shieldcn.dev/header/graph.svg?title=Budget+Tracker&subtitle=Personal+finance+REST+API+%C2%B7+Spring+Boot+4+%C2%B7+Java+21+%C2%B7+PostgreSQL&logo=java&align=left&mode=light" />
-  </picture>
-</p>
+# Budget Tracker
 
-<p align="center">
-  <a href="https://github.com/AbdulazeezOlawale/budget-tracker/stargazers"><img alt="GitHub stars" src="https://shieldcn.dev/github/stars/AbdulazeezOlawale/budget-tracker.svg?variant=secondary" /></a>
-  <a href="https://github.com/AbdulazeezOlawale/budget-tracker/network/members"><img alt="GitHub forks" src="https://shieldcn.dev/github/forks/AbdulazeezOlawale/budget-tracker.svg?variant=secondary" /></a>
-  <a href="https://github.com/AbdulazeezOlawale/budget-tracker/graphs/contributors"><img alt="Contributors" src="https://shieldcn.dev/github/contributors/AbdulazeezOlawale/budget-tracker.svg?variant=secondary" /></a>
-  <a href="https://github.com/AbdulazeezOlawale/budget-tracker/commits/main"><img alt="Last commit" src="https://shieldcn.dev/github/last-commit/AbdulazeezOlawale/budget-tracker.svg?variant=secondary" /></a>
-</p>
-
-A personal finance REST API built with Spring Boot 4, Java 21 and PostgreSQL.
-This phase of the project implements the complete, production-hardened
-**authentication layer**: registration, login, and refresh-token rotation with
-token-family reuse detection — the foundation every budget feature
-(categories, transactions, reports) will sit on.
+> **One line:** A multi-user personal-finance REST API in Java 21 / Spring Boot 4 with stateless JWT auth (access + rotating refresh tokens), Flyway-owned PostgreSQL schema, and an authenticated income-creation endpoint.
 
 ---
 
 ## Table of Contents
 
-- [Tech Stack](#tech-stack)
+- [Start Here](#start-here-if-you-only-read-three-things)
+- [Five-Minute Explanation](#five-minute-explanation)
 - [Getting Started](#getting-started)
-- [Architecture](#architecture)
+- [Repository Map](#repository-map)
+- [Architecture & Boundaries](#architecture--boundaries)
+- [Code Paths (Evidence, Not Inference)](#code-paths-evidence-not-inference)
 - [API Reference](#api-reference)
-  - [POST /api/v1/auth/register](#post-apiv1authregister)
-  - [POST /api/v1/auth/login](#post-apiv1authlogin)
-  - [POST /api/v1/auth/refresh](#post-apiv1authrefresh)
-  - [Calling authenticated endpoints](#calling-authenticated-endpoints)
-- [Error Handling](#error-handling)
+- [Error Contract](#error-contract)
 - [Security Design Decisions](#security-design-decisions)
+- [Income Feature: Decisions & Justifications](#income-feature-decisions--justifications)
 - [Database Schema](#database-schema)
+- [Testing](#testing)
 - [Roadmap](#roadmap)
+- [Project Metadata](#project-metadata)
 
 ---
 
-## Tech Stack
+## Start Here (if you only read three things)
 
-| Concern            | Choice                                   | Why                                                                 |
-|--------------------|------------------------------------------|---------------------------------------------------------------------|
-| Language / Runtime | Java 21                                  | Records for DTOs, modern text blocks, long-term support             |
-| Framework          | Spring Boot 4.0.9                        | First-class security, validation, JPA and actuator integration      |
-| Database           | PostgreSQL 18 (via Docker Compose)       | Correct `NUMERIC` money type, `TIMESTAMPTZ`, real constraints        |
-| Migrations         | Flyway                                   | Schema is versioned SQL, never generated from entities              |
-| ORM                | Spring Data JPA, `ddl-auto=validate`     | Hibernate validates the schema but can never mutate it              |
-| Auth               | Stateless JWT (jjwt 0.12.6, HS256)       | No server sessions; horizontal scaling for free                     |
-| Passwords          | BCrypt (`BCryptPasswordEncoder`)         | Adaptive, salted, industry standard                                 |
-| Rate limiting      | Bucket4j 8.10.1                          | In-process token bucket, no external dependency to start            |
-| Boilerplate        | Lombok                                   | `@Builder` / `@RequiredArgsConstructor` keep entities lean          |
-| Validation         | Jakarta Bean Validation                  | Constraints declared once on the request records                    |
+| Order | File | Why it matters |
+|---|---|---|
+| 1 | [`BudgetTrackerApplication.java`](src/main/java/com/olawale/budgettracker/BudgetTrackerApplication.java) | The single Spring Boot entry point |
+| 2 | [`SecurityConfig.java`](src/main/java/com/olawale/budgettracker/config/SecurityConfig.java) | The **only** "who may enter" rule set + filter chain order |
+| 3 | [`AuthService.java`](src/main/java/com/olawale/budgettracker/service/AuthService.java) | All authentication business logic (including token minting) |
+
+For the income feature specifically, add [`IncomeService.java`](src/main/java/com/olawale/budgettracker/service/IncomeService.java) — it is where the authenticated user becomes the record owner.
+
+---
+
+## Five-Minute Explanation
+
+- **Primary tasks in code:** register / login / refresh users; create income records owned by the authenticated user.
+- **Primary inputs:** HTTP JSON requests; `Authorization: Bearer <access_token>` headers; PostgreSQL rows.
+- **Primary outputs:** JSON DTO responses; writes to `users`, `refresh_tokens`, `incomes`; `401/400/409/429` JSON errors.
+- **Runtime:** Java 21, Spring Boot 4.0.9, PostgreSQL, Flyway, jjwt 0.12.6 (HS256), BCrypt, Bucket4j 8.10.1, Lombok.
+- **Layer rule:** controller (HTTP only) → service (business rules + transaction) → repository (persistence only) → database. DTOs are the only API boundary; JPA entities never cross it.
+- **Main code path (income):**
+  `POST /api/v1/incomes` → `RateLimitFilter` → `JwtAuthenticationFilter` (sets principal = JWT subject = user id) → `IncomeController` (`@Valid`) → `IncomeService` (principal → `findById` → save) → `IncomeResponse`.
+- **No frontend exists** in this repository: `src/main/resources/static/` and `templates/` are empty. API-only project.
 
 ---
 
@@ -59,7 +53,7 @@ token-family reuse detection — the foundation every budget feature
 ### Prerequisites
 
 - Java 21+
-- Docker (for PostgreSQL) — or any reachable PostgreSQL 16+ instance
+- Docker (for PostgreSQL) — or any reachable PostgreSQL instance
 - Maven (or the included `./mvnw` wrapper)
 
 ### 1. Start the database
@@ -68,434 +62,316 @@ token-family reuse detection — the foundation every budget feature
 docker compose up -d
 ```
 
-This runs PostgreSQL 18 with database `budget_tracker` on `localhost:5432`.
+Database `budget_tracker` on `localhost:5432` (see `application.properties` for credentials used locally).
 
-### 2. Provide the JWT signing secret
-
-The app refuses to start without `APP_JWT_SECRET`. Generate one and export it:
+### 2. JWT secret (env wins; dev fallback exists)
 
 ```bash
-export APP_JWT_SECRET="$(openssl rand -base64 32)"
-```
-
-(For local convenience you can keep it in `.env.local` and `source` it — that
-file is git-ignored and never committed.)
-
-### 3. Run the application
-
-```bash
+export APP_JWT_SECRET="$(openssl rand -base64 32)"   # or: source .env.local
 ./mvnw spring-boot:run
 ```
 
-Flyway applies the migrations on boot; the API is then live on
-`http://localhost:8080`. Health check: `GET /actuator/health` (public).
+`application.properties` declares
+`app.jwt.secret=${APP_JWT_SECRET:<dev-only fallback>}`. The environment variable
+**always wins**; the fallback exists so a fresh terminal still boots during
+development. **Production must inject a real secret** — the fallback is a
+committed, public key and is not safe beyond local use.
+
+### 3. Verify
+
+```bash
+curl http://localhost:8080/actuator/health     # {"status":"UP"} — public endpoint
+```
+
+Flyway applies `V1`, `V2`, `V3` on boot; Hibernate then **validates** entities
+against that schema (`ddl-auto=validate`) and never mutates it.
 
 ---
 
-## Architecture
+## Repository Map
 
-Layered Spring Boot application — each layer has exactly one job and
-dependencies only ever point downward:
+```
+src/main/java/com/olawale/budgettracker/
+├── BudgetTrackerApplication.java       Spring Boot entry point
+├── config/
+│   └── SecurityConfig.java             filter chain, URL rules, 401 entry point, PasswordEncoder bean
+├── controller/
+│   ├── RegisterController.java         POST /api/v1/auth/register → 201
+│   ├── LoginController.java            POST /api/v1/auth/login, /refresh → 200
+│   └── IncomeController.java           POST /api/v1/incomes → 201
+├── dto/
+│   ├── auth/AuthResponse.java          single token-pair contract for all three auth endpoints
+│   ├── login/                          LoginRequest, RefreshRequest
+│   ├── register/RegisterRequest.java
+│   └── income/
+│       ├── CreateIncomeRequest.java    amount only — no userId, no timestamps
+│       └── IncomeResponse.java         id, amount, createdAt only
+├── entity/                             User, RefreshToken, Income (never serialized directly)
+├── exception/                          domain exceptions + one GlobalExceptionHandler
+├── repository/                         UserRepository, RefreshTokenRepository, IncomeRepository
+├── security/
+│   ├── JwtAuthenticationFilter.java    Bearer token → SecurityContext (principal = user id)
+│   └── RateLimitFilter.java            per-IP bucket on auth paths only
+└── service/
+    ├── AuthService.java                register/login/refresh + one issueTokenPair mint point
+    ├── JwtService.java                 HS256 issue/verify; type, fid, jti claims
+    └── IncomeService.java              authenticated-user resolution + income creation
+src/main/resources/
+├── application.properties
+└── db/migration/V1…V3                  Flyway-owned schema
+src/test/java/com/olawale/budgettracker/
+├── BudgetTrackerApplicationTests.java  context load
+├── service/IncomeServiceTest.java      5 Mockito unit tests
+└── income/IncomeApiIntegrationTest.java 10 MockMvc + real-PostgreSQL tests
+```
+
+**Structural choices visible in the code:**
+- Filters are deliberately **not** `@Component`s — `SecurityConfig` constructs them manually so Boot doesn't also register them as global servlet filters (double execution).
+- All three auth endpoints return the same `AuthResponse` record — clients write token handling once.
+- `AuthService.issueTokenPair(...)` is the single mint point; auth flows cannot drift.
+
+---
+
+## Architecture & Boundaries
 
 ```
 HTTP request
    │
    ▼
-RateLimitFilter ────────► 429 if the IP exceeded its auth budget
+RateLimitFilter ───────── 429 if IP exceeded its auth budget (auth paths only)
    │
    ▼
-JwtAuthenticationFilter ► verifies Bearer token, populates SecurityContext
+JwtAuthenticationFilter ─ verifies "access" token, sets principal = user id
    │
    ▼
-SecurityConfig ─────────► single enforcement point: who may enter
+SecurityConfig ────────── single enforcement point: who may enter (401/403)
    │
    ▼
-Controller (thin) ──────► maps HTTP ⇄ DTO, no business logic
+Controller (@RestController, @Valid, @RequestBody) ─ thin: HTTP ⇄ DTO
    │
    ▼
-Service (@Transactional) ► all rules: hashing, rotation, reuse detection
+Service (@Transactional) ─ business rules, ownership, hashing, rotation
    │
    ▼
-Repository (Spring Data) ► persistence only
+Repository (Spring Data JPA) ─ persistence only
    │
    ▼
-PostgreSQL (Flyway-versioned schema)
+PostgreSQL (Flyway-versioned schema, DB constraints active)
 ```
 
-```
-src/main/java/com/olawale/budgettracker/
-├── config/        SecurityConfig          filter chain + entry point
-├── controller/    RegisterController      POST /register
-│                  LoginController         POST /login, POST /refresh
-├── dto/           records                 request/response contracts + validation
-├── entity/        User, RefreshToken      JPA entities (never cross the API boundary)
-├── exception/     domain exceptions       + GlobalExceptionHandler (one error shape)
-├── repository/    UserRepository          RefreshTokenRepository (atomic spend SQL)
-├── security/      JwtAuthenticationFilter RateLimitFilter
-└── service/       AuthService             JwtService
-```
+| Boundary | Owned by | Never crosses |
+|---|---|---|
+| Presentation | controllers + `dto/*` | entities, SQL, security internals |
+| Business logic | `service/*` | HTTP types (`ResponseEntity`) |
+| Persistence | `repository/*`, `entity/*` | validation rules, token handling |
+| Cross-cutting | `config`, `security`, `exception` | business rules |
 
-Key structural choices:
+---
 
-- **`AuthService` is the single mint point.** Register, login and refresh all
-  funnel through one private `issueTokenPair(...)` — the token contract can
-  never drift between flows.
-- **All three auth endpoints return the identical `AuthResponse` record.**
-  Clients write the token-handling code once.
-- **Controllers are thin.** Zero logic in the HTTP layer; everything testable
-  lives in services.
-- **Filters are deliberately *not* `@Component`s.** They are registered
-  manually in `SecurityConfig` so Spring Boot does not also install them as
-  global servlet filters (which would double-run them and bypass chain order).
+## Code Paths (Evidence, Not Inference)
+
+### Income creation — request to row
+
+1. `JwtAuthenticationFilter.doFilterInternal` verifies the token via
+   `JwtService.verify(token, "access")` and sets a
+   `UsernamePasswordAuthenticationToken` whose **principal is `claims.getSubject()`** — the user id string.
+2. `SecurityConfig.authorizeHttpRequests` requires authentication for
+   `/api/v1/incomes/**`; missing/invalid token ⇒ the custom entry point writes `401`.
+3. `IncomeController.createIncome` (`@PostMapping`, `@Valid @RequestBody
+   CreateIncomeRequest`) delegates to `incomeService.createIncome(request)`.
+4. `IncomeService.resolveAuthenticatedUser` reads the principal from
+   `SecurityContextHolder`, parses it to `Long`, calls `userRepository.findById` —
+   an indexed PK lookup. An unresolvable identity throws
+   `AuthenticatedUserNotFoundException` → `401`.
+5. `IncomeService` saves `Income.builder().user(owner).amount(...).build()` inside
+   `@Transactional`; `@PrePersist` stamps `createdAt`.
+6. `IncomeResponse.from(saved)` maps **only** `id`, `amount`, `createdAt` to JSON.
+
+### Refresh — the security-critical path
+
+`LoginController.refresh` → `AuthService.refresh` →
+`JwtService.verify(token, "refresh")` (type claim enforced) →
+`RefreshTokenRepository.findByTokenHash(SHA-256)` →
+`spendToken` (atomic conditional UPDATE; `0` rows = concurrent double-spend) →
+`revokeAllInFamily` on reuse → `issueTokenPair` (new pair, same family).
+The method is `@Transactional(noRollbackFor = InvalidTokenException.class)` so
+the family burn **commits even though the method throws**.
 
 ---
 
 ## API Reference
 
-Base URL: `http://localhost:8080`
-All bodies are `application/json`. All dates/times in errors are UTC (`Instant`).
+Base URL: `http://localhost:8080`. All bodies `application/json`.
+Error timestamps are UTC (`Instant`).
 
----
+### Auth endpoints (unchanged by the income feature)
 
-### POST /api/v1/auth/register
+| Endpoint | Method | Auth | Success |
+|---|---|---|---|
+| `/api/v1/auth/register` | POST | public | `201` + `AuthResponse` (auto sign-in) |
+| `/api/v1/auth/login` | POST | public | `200` + `AuthResponse` |
+| `/api/v1/auth/refresh` | POST | public | `200` + rotated `AuthResponse` |
+| `/actuator/health` | GET | public | `200` `{"status":"UP"}` |
 
-Creates a user account **and signs them in immediately** — registration *is*
-authentication, so the client gets a usable token pair with one round trip.
-
-**Request body**
-
-| Field      | Type   | Constraints                          |
-|------------|--------|--------------------------------------|
-| `fullName` | string | required, 2–100 chars                |
-| `email`    | string | required, valid email, ≤ 255 chars   |
-| `password` | string | required, 8–128 chars                |
+`AuthResponse` shape (all three auth endpoints):
 
 ```json
 {
-  "fullName": "Jane Doe",
-  "email": "jane@example.com",
-  "password": "s3cret-pass"
-}
-```
-
-**Response — `201 Created`**
-
-```json
-{
-  "accessToken": "eyJhbGciOiJIUzI1NiJ9...",
-  "refreshToken": "eyJhbGciOiJIUzI1NiJ9...",
-  "tokenType": "Bearer",
+  "accessToken": "eyJ...", "refreshToken": "eyJ...", "tokenType": "Bearer",
   "accessTokenExpiresInSeconds": 900,
-  "user": {
-    "id": 1,
-    "fullName": "Jane Doe",
-    "email": "jane@example.com"
-  }
+  "user": { "id": 1, "fullName": "Jane Doe", "email": "jane@example.com" }
 }
 ```
 
-**Errors**
+Access token TTL 15 min (stateless); refresh TTL 7 days (DB-backed, rotating,
+single-use, family-revocable). Full rules: [`AuthService.java`](src/main/java/com/olawale/budgettracker/service/AuthService.java).
 
-| Status | When                                                        |
-|--------|-------------------------------------------------------------|
-| `400`  | Validation failed — `fieldErrors` names each bad field      |
-| `409`  | Email already registered                                    |
-| `429`  | Rate limit exceeded for this IP (default 10 req/min)        |
+### `POST /api/v1/incomes` (new)
 
-> Note: `409` on register is a deliberate trade-off — account existence is
-> public knowledge at signup. Login (the enumeration-attack surface) stays
-> timing-safe and generic; see [Security Design Decisions](#security-design-decisions).
+**Headers:** `Authorization: Bearer <access_token>`, `Content-Type: application/json`
 
----
-
-### POST /api/v1/auth/login
-
-Exchanges email + password for a fresh access/refresh token pair. Each login
-starts a **new refresh-token family** (a new session lineage), so a stolen old
-family can never collide with a new legitimate session.
-
-**Request body**
-
-| Field      | Type   | Constraints                        |
-|------------|--------|------------------------------------|
-| `email`    | string | required, valid email, ≤ 255 chars |
-| `password` | string | required, ≤ 128 chars              |
+**Request body** — the only accepted field:
 
 ```json
-{
-  "email": "jane@example.com",
-  "password": "s3cret-pass"
-}
+{ "amount": 50000.00 }
 ```
 
-**Response — `200 OK`** — same `AuthResponse` shape as register.
+| Field | Type | Constraints |
+|---|---|---|
+| `amount` | JSON number | `@NotNull`, `@DecimalMin("1.00")`, `@Digits(15,2)` |
 
-**Errors**
+`userId`, `createdAt`, ids and entity relationships are **absent by design** —
+unknown properties are ignored, and ownership always comes from the token.
 
-| Status | When                                                             |
-|--------|------------------------------------------------------------------|
-| `400`  | Validation failed                                                |
-| `401`  | Wrong email **or** wrong password — one indistinguishable answer |
-| `429`  | Rate limit exceeded                                              |
-
----
-
-### POST /api/v1/auth/refresh
-
-Spends the presented refresh token and rotates it. This is the security-critical
-endpoint; the full rules live in
-[`AuthService.refresh`](src/main/java/com/olawale/budgettracker/service/AuthService.java).
-
-**Request body**
-
-| Field          | Type   | Constraints |
-|----------------|--------|-------------|
-| `refreshToken` | string | required    |
+**Response — `201 Created`:**
 
 ```json
-{
-  "refreshToken": "eyJhbGciOiJIUzI1NiJ9..."
-}
+{ "id": 1, "amount": 50000.0, "createdAt": "2026-12-01T22:00:00.123456789Z" }
 ```
 
-**Response — `200 OK`**
+`createdAt` is an `Instant` mapped to PostgreSQL `TIMESTAMPTZ` — the repository's
+established timestamp convention (see [decisions](#income-feature-decisions--justifications)).
 
-A **new** access token *and* a **new** refresh token (same family). The refresh
-token you just sent is now permanently dead — using it a second time revokes
-the entire family.
+**Errors:**
 
-**Errors**
+| Status | When |
+|---|---|
+| `400` | Missing amount, `< 1.00`, negative, zero, > 2 fractional digits, malformed JSON |
+| `401` | Missing / invalid / expired / wrong-type access token, or unresolvable user |
+| `400` | Rare DB constraint breach — fixed generic message, no SQL leaked |
+| `500` | Unexpected error — generic message; full trace logged server-side only |
 
-| Status | When                                                                        |
-|--------|-----------------------------------------------------------------------------|
-| `400`  | Validation failed                                                           |
-| `401`  | Token malformed / expired / wrong type / unknown / **reuse detected**       |
-| `429`  | Rate limit exceeded                                                         |
-
-**What makes a refresh fail (in check order):**
-
-1. JWT signature or expiry invalid, or `type` claim is not `refresh`
-   (an access token cannot be used here) — rejected statelessly, no DB hit.
-2. Token hash not found in `refresh_tokens` (e.g. purged).
-3. Token already `revoked` → **reuse detected** → the whole token family is
-   burned and the event is logged at `ERROR` level.
-4. Row past `expires_at` → spent anyway, then rejected.
-5. Concurrent double-spend (two requests raced with the same token) → the
-   loser's atomic compare-and-spend affects 0 rows → treated as reuse,
-   family burned.
-
----
-
-### Calling authenticated endpoints
-
-Every route other than the three auth endpoints and `/actuator/health`
-requires the access token:
+**Postman quick check:**
 
 ```bash
-curl -H "Authorization: Bearer <accessToken>" http://localhost:8080/api/v1/...
+# 1. login → copy accessToken from the response
+curl -X POST http://localhost:8080/api/v1/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"jane@example.com","password":"s3cret-pass"}'
+
+# 2. create income
+curl -X POST http://localhost:8080/api/v1/incomes \
+  -H 'Content-Type: application/json' -H 'Authorization: Bearer <accessToken>' \
+  -d '{"amount":50000.00}'
 ```
-
-Missing/invalid token → `401` with `WWW-Authenticate: Bearer`.
-
-**Token lifetimes** (configurable in `application.properties`):
-
-| Token            | TTL              | Where verified                          |
-|------------------|------------------|------------------------------------------|
-| Access (`type=access`)  | 15 minutes | Stateless — signature + claims only |
-| Refresh (`type=refresh`) | 7 days    | Signature **plus** DB row lookup     |
-
-The refresh token carries a random `jti` (so two tokens minted in the same
-second are never byte-identical → never hash-identical) and an `fid` claim —
-the **family id** shared by every rotated successor, which is what makes
-whole-lineage revocation possible.
 
 ---
 
-## Error Handling
+## Error Contract
 
-Every error leaves the system in **one shape**, produced by
-`GlobalExceptionHandler` (`@RestControllerAdvice`):
+One shape, produced by the single `@RestControllerAdvice`
+([`GlobalExceptionHandler.java`](src/main/java/com/olawale/budgettracker/exception/GlobalExceptionHandler.java)):
 
 ```json
 {
   "status": 400,
   "message": "Validation failed",
-  "fieldErrors": {
-    "email": "must be a well-formed email address",
-    "password": "size must be between 8 and 128"
-  },
-  "timestamp": "2026-11-20T21:30:00Z"
+  "fieldErrors": { "amount": "Income must be at least 1.00" },
+  "timestamp": "2026-12-01T21:30:00Z"
 }
 ```
 
-| Exception                     | Status | Message policy                                   |
-|-------------------------------|--------|---------------------------------------------------|
-| `MethodArgumentNotValidException` | `400` | Per-field validation messages                    |
-| `EmailAlreadyExistsException` | `409`  | Names the email (the caller just supplied it)     |
-| `InvalidCredentialsException` | `401`  | Generic — never says whether email or password failed |
-| `InvalidTokenException`       | `401`  | Generic — never distinguishes why the token died  |
-| Unauthenticated request       | `401`  | `Authentication required` + `WWW-Authenticate`    |
-| Rate limited                  | `429`  | `Too many requests` + `Retry-After: 60`           |
-
-Anything unmapped falls through to Spring's default `5xx` handling — no
-exception message or stack trace is ever serialized to clients.
+| Exception | Status | Message policy |
+|---|---|---|
+| `MethodArgumentNotValidException` | `400` | Per-field messages |
+| `HttpMessageNotReadableException` | `400` | `Malformed request body` (added with the income feature — was a raw 500) |
+| `EmailAlreadyExistsException` | `409` | Names the email the caller just supplied |
+| `InvalidCredentialsException` | `401` | Generic — never says which half failed |
+| `InvalidTokenException` | `401` | Generic — never distinguishes why the token died |
+| `AuthenticatedUserNotFoundException` | `401` | Generic; client should re-authenticate |
+| `DataIntegrityViolationException` | `400` | Fixed generic text; SQL/table/constraint names never serialized |
+| Any `Exception` | `500` | `An unexpected error occurred`; full trace logged server-side |
+| Unauthenticated request | `401` | `Authentication required` + `WWW-Authenticate: Bearer` |
+| Rate limited | `429` | `Too many requests` + `Retry-After: 60` |
 
 ---
 
 ## Security Design Decisions
 
-The choices below are the real substance of this phase. Each one exists to
-defeat a specific attack or failure mode.
+Each decision below is a response to a concrete failure mode visible in the code.
 
-### 1. Store refresh-token **hashes**, never raw tokens
+1. **Refresh hashes, never raw tokens.** `refresh_tokens.token_hash` = SHA-256 hex. A DB leak yields zero API-usable credentials.
+2. **Rotate + families + reuse detection.** A spent token presented twice is indistinguishable from theft → `revokeAllInFamily` burns every descendant; logged at `ERROR`.
+3. **Atomic compare-and-spend.** `spendToken` is one conditional `UPDATE ... WHERE revoked = false`; concurrent double-spend can't both win.
+4. **`noRollbackFor` on the failure path.** Security-critical writes (family burn) must commit even though the method throws.
+5. **Timing equalization on login.** Unknown emails still run BCrypt against a dummy hash; response time can't enumerate accounts.
+6. **One indistinguishable `401`** for wrong email/password. Register's `409` is a deliberate UX trade-off (signup existence is public).
+7. **Per-IP Bucket4j on auth endpoints only**, before JWT verification. Known limit: in-JVM buckets — move to gateway/shared store for multi-instance.
+8. **Truly stateless chain.** `STATELESS` sessions, CSRF disabled (tokens live in the header), no `httpBasic`/`formLogin`; a custom entry point restores correct `401 + WWW-Authenticate` after removing Spring's default door.
+9. **The JWT filter never rejects on its own.** It leaves bad requests anonymous; `SecurityConfig` is the single place to audit "who may enter".
+10. **Type-claim separation.** `type=access` vs `type=refresh` asserted on every verification — tokens cannot cross endpoints.
+11. **`JwtService.verify` returns `Optional.empty()`** for every JWT failure — no `500` that reveals why.
+12. **One email normalization rule** (`trim().toLowerCase(Locale.ROOT)`) in `AuthService`, applied at every entry point.
+13. **Flyway owns schema; Hibernate validates.** `CHECK`/FK constraints are real database truth, never application-only assumptions.
+14. **`DispatcherType.ERROR` permitted** — otherwise Tomcat's internal `/error` forward would turn every 404 on a protected route into a 401.
+15. **`@ManyToOne(LAZY)` from `RefreshToken` to `User`** — the user row is re-fetched deliberately after the bulk spend clears the persistence context (otherwise `LazyInitializationException`).
 
-`refresh_tokens.token_hash` holds the SHA-256 hex of the JWT, not the JWT.
-A database leak therefore yields **zero API-usable credentials** — an attacker
-would still have to forge a validly signed token.
+---
 
-### 2. Rotate-on-refresh with token **families** and reuse detection
+## Income Feature: Decisions & Justifications
 
-A refresh token is single-use. Presenting an already-spent token is either a
-buggy client double-fire or a **stolen token** — and the two are
-indistinguishable, so the safe response is to burn the entire family
-(`revokeAllInFamily`): every live descendant dies, including tokens the
-attacker already rotated to. This converts silent token theft into a loud,
-total session invalidation (`ERROR` log line, easy to alert on).
+The income implementation had a written design brief with specific suggestions. The choices actually made — and why they differ where they do — are recorded here so a reviewer can follow the reasoning.
 
-### 3. Atomic compare-and-spend closes the double-spend race
-
-A naive *find → check → save* lets two concurrent requests both "win" with the
-same token. `RefreshTokenRepository.spendToken` is a single conditional
-`UPDATE ... WHERE token_hash = ? AND revoked = false`; the row lock makes it a
-compare-and-swap. A return of `0` means someone else spent it first → reuse
-path.
-
-### 4. `@Transactional(noRollbackFor = InvalidTokenException.class)`
-
-The reuse-detection writes **must survive the exception** that reports the
-attack. With default rollback semantics, throwing `InvalidTokenException`
-would undo the family burn and the stolen tokens would live on. This is a
-subtle bug class worth remembering: security-critical writes on failure paths
-need explicit transaction semantics.
-
-### 5. Timing-attack equalization on login
-
-Unknown-email logins still run a BCrypt comparison against a real pre-computed
-hash of a dummy password. Both failure branches burn ~100 ms, so response
-**time** cannot enumerate which emails have accounts.
-
-### 6. One indistinguishable `401` for wrong email and wrong password
-
-`InvalidCredentialsException` carries a single generic message regardless of
-which half failed. Combined with #5, login leaks nothing about account
-existence. (Register intentionally returns `409` — signup is a UX-first flow;
-the trade-off is documented above.)
-
-### 7. Per-IP token-bucket rate limiting on auth endpoints only
-
-Bucket4j, 10 requests/minute default, applied *before* JWT verification so
-brute-forcers are throttled before the server spends CPU on signature checks
-or BCrypt. `429` + `Retry-After` returned as JSON.
-**Known limitation (documented in code):** buckets are in-JVM — per-instance
-and reset on restart. Multi-instance deployments must move this to the gateway
-or a shared store (bucket4j + Hazelcast/Redis).
-
-### 8. Truly stateless security chain
-
-`SessionCreationPolicy.STATELESS`, CSRF disabled (no cookies are ever used for
-auth — the token lives in the `Authorization` header, which CSRF cannot
-reach), and `httpBasic`/`formLogin` left off. Disabling httpBasic removes
-Spring's default 401 door, so a custom `authenticationEntryPoint` restores
-correct `401 + WWW-Authenticate: Bearer` semantics (otherwise anonymous
-requests would wrongly get `403`).
-
-### 9. The JWT filter never rejects on its own
-
-A missing/invalid token simply leaves the request anonymous; the single
-`authorizeHttpRequests` rule set in `SecurityConfig` produces the 401. One
-enforcement point beats scattered `response.sendError(...)` calls — you can
-audit "who may enter" by reading one file.
-
-### 10. Type-claim separation of access vs refresh tokens
-
-Both tokens are signed with the same HS256 key, so each carries a `type`
-claim (`access` / `refresh`). Verification always asserts the expected type:
-an access token can never impersonate a refresh token and vice versa.
-
-### 11. Fail-all, never leak: `JwtService.verify` returns `Optional.empty()`
-
-Bad signature, expiry, malformed structure — every JWT failure collapses into
-one indistinguishable empty result. Verification can never throw a `500` that
-reveals *why* a token died.
-
-### 12. Email normalization in exactly one place
-
-`AuthService.normalizeEmail` (trim + lowercase, `Locale.ROOT`) is applied at
-every entry point — register, login, refresh lookups. Normalizing in two
-places differently is how accounts become unreachable; one rule, one home.
-
-### 13. Schema owned by Flyway, validated by Hibernate
-
-`ddl-auto=validate` means Hibernate will refuse to boot if the entities and
-migrations disagree, but can never mutate the schema. Money is
-`NUMERIC(15,2)` (never floating point), timestamps are `TIMESTAMPTZ`, and
-invariants live in the database: `CHECK (amount > 0)`, `CHECK (type IN
-('INCOME','EXPENSE'))`, and a composite foreign key
-`(category_id, type) → categories (id, type)` that makes it **impossible** to
-attach an EXPENSE transaction to an INCOME category, no matter what application
-bug occurs.
-
-### 14. Secrets out of the repo
-
-`app.jwt.secret=${APP_JWT_SECRET}` — the environment variable is mandatory at
-startup; `.env*` files are git-ignored. No default fallback: a forgotten secret
-fails loudly, never silently runs on a known key.
-
-### Other deliberate choices
-
-- **BCrypt over Argon2/SCrypt** — universally available in Spring Security,
-  tuned cost, and no parameter-tuning footgun for a first production system.
-- **HS256 symmetric signing over RS256** — a single-service architecture has
-  one verifier; key distribution for asymmetric signing only pays off once
-  other services must verify tokens independently. The secret is 32 random
-  bytes (`openssl rand -base64 32`).
-- **Short access token (15 min), long refresh (7 days)** — the classic trade:
-  stolen access tokens expire quickly and statelessly; the stateful layer
-  (DB-backed rotation + family revocation) is only paid for where revocation
-  actually matters.
-- **`DispatcherType.ERROR` permitted in the security chain** — without it,
-  Tomcat's internal forward to `/error` re-enters the chain anonymously and
-  every 404 on a protected path would be misreported as a 401.
-- **`@ManyToOne(LAZY)` from `RefreshToken` to `User`** — refresh verification
-  usually only needs the claims already in the token; the user row is loaded
-  on demand (and re-fetched deliberately after the persistence context is
-  cleared by the bulk spend update).
+| Decision made | Brief suggested | Justification |
+|---|---|---|
+| **`TIMESTAMPTZ` + `Instant`** for `incomes.created_at`; response `createdAt` carries `Z` | `TIMESTAMP` + `LocalDateTime`; example showed an offset-less string | The repo already maps `users.created_at` and `refresh_tokens.expires_at` as `TIMESTAMPTZ`↔`Instant` with `@PrePersist`. Introducing a second time convention would make the API inconsistent and lose timezone correctness. Brief §3 explicitly permits following established project conventions over its example. |
+| **`NUMERIC(17,2)`** for income amount | Exactly that — adopted | `@Digits(integer=15, fraction=2)` fits precisely inside 17/2, so no valid request can ever be truncated or rejected by the DB scale. Contrast: V1 transactions use `NUMERIC(15,2)` — a *different* table with a different historical decision; the income brief's wider type was followed deliberately. |
+| **`CHECK (amount >= 1.00)`** | Adopted | Database enforces the floor independently of `@DecimalMin`. Java validation can change; the DB invariant cannot be bypassed by a future code path, a script, or a bug. |
+| **Owner from `SecurityContextHolder` principal** → `findById` | Same — adopted | The existing `JwtAuthenticationFilter` already puts the user id string in the principal. Parsing that and doing one indexed PK lookup is the shortest correct path; no second auth abstraction was invented. |
+| **Request DTO has exactly one field** (`amount`) | Same — adopted | Structurally prevents the client from choosing an owner or a timestamp. Unknown `userId` is ignored by Jackson and the test suite proves the persisted owner is the token's user. |
+| **`@PrePersist` for `createdAt`** | Lifecycle callback or service assignment — callback chosen | Matches `User`/`RefreshToken`. Service-level assignment would duplicate a working convention and let a second call site forget it. |
+| **`IncomeRepository.countByUser_Id` added** | "Standard save only" for creation | Satisfies §9's "never retrieve all incomes when only one user's data is required" as the ready primitive for a future listing endpoint; it adds no custom SQL. |
+| **4 new handlers added to the existing advice class** | Integrate with existing `@RestControllerAdvice` | Malformed JSON previously escaped as 500 and there was no 500 catch-all — both violate this feature's error contract. The change is confined to the one existing handler class; no competing handler was created. |
+| **No rate limiting on `/incomes`** | Do not introduce a dependency | Per §17. Existing `RateLimitFilter` guards auth paths only; frontend duplicate-submission prevention is *not* server-side protection — recorded as future hardening. |
+| **No frontend work** | Implement if present | `static/` and `templates/` are empty — no framework, API client, or token store exists to integrate with. Report: cannot be performed here. |
+| **No locking / idempotency / totals cache** | Out of scope | Independent inserts need no locking; a derived sum must not be stored (race-prone). Both are documented as future considerations, not invented implementations. |
 
 ---
 
 ## Database Schema
 
-Applied by Flyway from `src/main/resources/db/migration/`.
+Flyway migrations live in `src/main/resources/db/migration/`. Never edit an
+applied migration — add the next sequential version.
 
 ### V1 — core tables
 
 ```
 users
 ├── id            BIGINT identity PK
-├── full_name     VARCHAR(100)  NOT NULL
-├── email         VARCHAR(255)  NOT NULL UNIQUE
-├── password_hash VARCHAR(255)  NOT NULL          -- BCrypt, never the password
-└── created_at    TIMESTAMPTZ   NOT NULL
+├── full_name     VARCHAR(100) NOT NULL
+├── email         VARCHAR(255) NOT NULL UNIQUE
+├── password_hash VARCHAR(255) NOT NULL          -- BCrypt
+└── created_at    TIMESTAMPTZ NOT NULL
 
-categories                                       -- reserved for the next phase
+categories                                       -- reserved for a later phase
 ├── id        BIGINT identity PK
 ├── user_id   BIGINT → users(id)
 ├── name      VARCHAR(100) NOT NULL
-├── type      VARCHAR(20)  CHECK IN ('INCOME','EXPENSE')
+├── type      VARCHAR(20) CHECK IN ('INCOME','EXPENSE')
 ├── UNIQUE (user_id, name, type)
 └── UNIQUE (id, type)      -- target of the transaction type-lock FK
 
-transactions                                     -- reserved for the next phase
+transactions                                     -- reserved for a later phase
 ├── id               BIGINT identity PK
 ├── user_id          BIGINT → users(id)
 ├── category_id      BIGINT, (category_id,type) → categories(id,type)
@@ -512,30 +388,77 @@ transactions                                     -- reserved for the next phase
 refresh_tokens
 ├── id         BIGINT identity PK
 ├── user_id    BIGINT → users(id)
-├── token_hash VARCHAR(64) NOT NULL UNIQUE        -- SHA-256 hex, never the raw JWT
+├── token_hash VARCHAR(64) NOT NULL UNIQUE        -- SHA-256 hex
 ├── family_id  UUID NOT NULL                      -- rotation lineage
 ├── expires_at TIMESTAMPTZ NOT NULL
 ├── revoked    BOOLEAN NOT NULL DEFAULT FALSE
 └── indexes on family_id, user_id
 ```
 
+### V3 — incomes (new)
+
+```
+incomes
+├── id         BIGINT identity PK
+├── user_id    BIGINT NOT NULL → users(id)        -- fk_incomes_user
+├── amount     NUMERIC(17,2) NOT NULL             -- chk_income_amount: >= 1.00
+├── created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+└── index on user_id                              -- idx_incomes_user_id
+```
+
+---
+
+## Testing
+
+### Commands
+
+```bash
+./mvnw test                                          # everything (16 tests)
+./mvnw test -Dtest='IncomeServiceTest,IncomeApiIntegrationTest'   # income only
+```
+
+Results: `target/surefire-reports/*.txt`. Current state: **16/16 pass, BUILD SUCCESS**.
+
+### What each suite proves
+
+| Suite | Mechanism | Coverage |
+|---|---|---|
+| `IncomeServiceTest` (5) | Mockito unit tests, no DB/HTTP | amount persistence, ownership from principal, DTO mapping, unresolvable user, missing context |
+| `IncomeApiIntegrationTest` (10) | `@SpringBootTest` + MockMvc against the configured PostgreSQL | Flyway schema, 201 contract, all 400 cases, 401 (missing/forged/expired), `userId` injection ignored, DB CHECK and FK rejection, independent inserts |
+| `BudgetTrackerApplicationTests` (1) | Original context-load test | whole application context boots (auth untouched) |
+
+Integration tests create timestamp-suffixed users and delete their rows in `@AfterEach`;
+no Testcontainers dependency exists — the project's own configured PostgreSQL
+is the integration target, matching the pre-existing convention.
+
+### Manual (Postman / curl)
+
+Register → login → copy `accessToken` → `POST /api/v1/incomes` with
+`{"amount": 50000.00}`. Verify rejections with `0`, `-5`, `0.99`, `10.999`,
+`{}`, malformed JSON, and a request without/with a tampered Bearer token.
+If port 8080 is occupied by another local process, run with
+`-Dspring-boot.run.arguments=--server.port=8081`.
+
 ---
 
 ## Roadmap
 
+- [x] Authentication layer: register / login / refresh with rotation & reuse detection
+- [x] Income creation endpoint with DB-enforced amount floor and ownership
+- [ ] Income listing / summary endpoints (`countByUser_Id` primitive already present)
 - [ ] Categories CRUD API (schema already migrated and FK-locked)
 - [ ] Transactions CRUD API with pagination and date-range queries
-- [ ] Monthly summary / report endpoints
-- [ ] Logout endpoint (revoke current refresh family) + admin token revocation
-- [ ] Scheduled purge of expired/revoked `refresh_tokens` rows
-- [ ] Test suite: MockMvc contract tests + Testcontainers integration tests
-- [ ] Shared-store rate limiting when moving to multi-instance deployment
+- [ ] Frontend (none exists in this repository) with amount form, loading state, and 401→refresh→retry
+- [ ] Rate limiting on `/incomes` and shared-store limiting for multi-instance
+- [ ] Scheduled purge of expired/revoked `refresh_tokens`
+- [ ] Testcontainers-based DB tests (current integration tests use configured PostgreSQL)
 
 ---
 
 ## Project Metadata
 
 - Group / artifact: `com.olawale:budget-tracker`
-- Package: `com.olawale.budgettracker`
+- Base package: `com.olawale.budgettracker`
 - Build: `./mvnw clean verify`
-- Spring Boot: 4.0.9 · Java: 21
+- Spring Boot 4.0.9 · Java 21 · PostgreSQL · Flyway
+- **Evidence note:** every behavior in this document is grounded in the files linked above; no frontend, scheduler, or additional service exists in the inspected repository.
