@@ -1,6 +1,6 @@
 # Budget Tracker
 
-> **One line:** A multi-user personal-finance REST API in Java 21 / Spring Boot 4 with stateless JWT auth (access + rotating refresh tokens), Flyway-owned PostgreSQL schema, and an authenticated income-creation endpoint.
+> **One line:** A multi-user personal-finance REST API in Java 21 / Spring Boot 4 with stateless JWT auth (access + rotating refresh tokens), Flyway-owned PostgreSQL schema, and owner-scoped category/income/expense CRUD.
 
 ---
 

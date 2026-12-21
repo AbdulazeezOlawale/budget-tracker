@@ -77,6 +77,31 @@ public class GlobalExceptionHandler {
                 return ResponseEntity.badRequest().body(body);
         }
 
+        // Resource not found or not owned → 404. No information leakage about
+        // other users' resources.
+        @ExceptionHandler(ResourceNotFoundException.class)
+        public ResponseEntity<ApiError> handleNotFound(ResourceNotFoundException ex) {
+            var body = new ApiError(HttpStatus.NOT_FOUND.value(),
+                            ex.getMessage(), Map.of(), Instant.now());
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body(body);
+        }
+
+        // Category already exists for this user and type → 409
+        @ExceptionHandler(CategoryAlreadyExistsException.class)
+        public ResponseEntity<ApiError> handleCategoryAlreadyExists(CategoryAlreadyExistsException ex) {
+            var body = new ApiError(HttpStatus.CONFLICT.value(),
+                            ex.getMessage(), Map.of(), Instant.now());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(body);
+        }
+
+        // Invalid category type → 400
+        @ExceptionHandler(InvalidCategoryTypeException.class)
+        public ResponseEntity<ApiError> handleInvalidCategoryType(InvalidCategoryTypeException ex) {
+            var body = new ApiError(HttpStatus.BAD_REQUEST.value(),
+                            ex.getMessage(), Map.of(), Instant.now());
+            return ResponseEntity.badRequest().body(body);
+        }
+
         // Last resort: log the full cause server-side, expose only a generic message.
         @ExceptionHandler(Exception.class)
         public ResponseEntity<ApiError> handleUnexpected(Exception ex) {
