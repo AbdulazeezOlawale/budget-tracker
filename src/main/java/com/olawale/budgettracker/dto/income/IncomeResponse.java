@@ -3,6 +3,7 @@ package com.olawale.budgettracker.dto.income;
 import java.math.BigDecimal;
 import java.time.Instant;
 
+import com.olawale.budgettracker.entity.Category;
 import com.olawale.budgettracker.entity.Income;
 
 /**
@@ -13,9 +14,18 @@ import com.olawale.budgettracker.entity.Income;
 public record IncomeResponse(
         Long id,
         BigDecimal amount,
+        Long categoryId,
+        String categoryName,
         Instant createdAt
 ) {
     public static IncomeResponse from(Income income) {
-        return new IncomeResponse(income.getId(), income.getAmount(), income.getCreatedAt());
+        Category category = income.getCategory();
+        return new IncomeResponse(
+                income.getId(),
+                income.getAmount(),
+                category != null ? category.getId() : null,
+                category != null ? category.getName() : null,
+                income.getCreatedAt()
+        );
     }
 }

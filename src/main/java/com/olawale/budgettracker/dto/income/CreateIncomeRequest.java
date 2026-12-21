@@ -18,6 +18,9 @@ public record CreateIncomeRequest(
         @NotNull(message = "Amount is required")
         @DecimalMin(value = "1.00", inclusive = true, message = "Income must be at least 1.00")
         @Digits(integer = 15, fraction = 2, message = "Amount supports at most 2 decimal places")
-        BigDecimal amount
+        BigDecimal amount,
+
+        Long categoryId // optional — income may be uncategorized
+
 ) {
 }

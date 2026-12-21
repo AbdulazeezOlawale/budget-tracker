@@ -2,7 +2,11 @@ package com.olawale.budgettracker.income;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.patch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import java.math.BigDecimal;
@@ -25,17 +29,21 @@ import org.springframework.test.web.servlet.MvcResult;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.olawale.budgettracker.entity.Category;
 import com.olawale.budgettracker.entity.Income;
+import com.olawale.budgettracker.entity.RefreshToken;
 import com.olawale.budgettracker.entity.User;
+import com.olawale.budgettracker.repository.CategoryRepository;
 import com.olawale.budgettracker.repository.IncomeRepository;
+import com.olawale.budgettracker.repository.RefreshTokenRepository;
 import com.olawale.budgettracker.repository.UserRepository;
 import com.olawale.budgettracker.service.JwtService;
 
 /**
- * Integration tests against the project's real configured PostgreSQL, the same
- * convention as BudgetTrackerApplicationTests. Verifies the layers that only
- * exist together at runtime: security chain, JSON contract, Flyway schema,
- * and the database's independent enforcement of the amount floor.
+ * Integration tests against the project's real configured PostgreSQL. Verifies
+ * the income layer with categories: security chain, JSON contract, Flyway
+ * schema, owner enforcement, and the database's independent enforcement of the
+ * amount floor.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -44,8 +52,6 @@ class IncomeApiIntegrationTest {
     @Autowired
     private MockMvc mockMvc;
 
-    // Plain Jackson instance: parsing the API responses needs no Boot customization,
-    // and Boot 4's test context does not expose the ObjectMapper bean here.
     private final ObjectMapper objectMapper = new ObjectMapper();
 
     @Autowired
@@ -55,10 +61,16 @@ class IncomeApiIntegrationTest {
     private IncomeRepository incomeRepository;
 
     @Autowired
+    private CategoryRepository categoryRepository;
+
+    @Autowired
     private PasswordEncoder passwordEncoder;
 
     @Autowired
     private JwtService jwtService;
+
+    @Autowired
+    private RefreshTokenRepository refreshTokenRepository;
 
     @Autowired
     private JdbcTemplate jdbcTemplate;
@@ -67,13 +79,18 @@ class IncomeApiIntegrationTest {
     private String jwtSecret;
 
     private final List<Long> incomeIdsToClean = new java.util.ArrayList<>();
+    private final List<Long> categoryIdsToClean = new java.util.ArrayList<>();
     private final List<Long> userIdsToClean = new java.util.ArrayList<>();
 
     @AfterEach
     void cleanData() {
-        incomeRepository.deleteAllById(incomeIdsToClean);
-        userRepository.deleteAllById(userIdsToClean);
+        // Delete in FK order: incomes -> categories -> refresh_tokens -> users
+        incomeRepository.deleteAll();
+        categoryRepository.deleteAll();
+        refreshTokenRepository.deleteAll();
+        userRepository.deleteAll();
         incomeIdsToClean.clear();
+        categoryIdsToClean.clear();
         userIdsToClean.clear();
     }
 
@@ -83,6 +100,13 @@ class IncomeApiIntegrationTest {
                 .passwordHash(passwordEncoder.encode("supersecretpw1")).build());
         userIdsToClean.add(user.getId());
         return user;
+    }
+
+    private Category createCategory(User owner, String name, String type) {
+        Category category = categoryRepository.save(Category.builder()
+                .user(owner).name(name).type(type).build());
+        categoryIdsToClean.add(category.getId());
+        return category;
     }
 
     private String bearer(User user) {
@@ -98,20 +122,26 @@ class IncomeApiIntegrationTest {
     }
 
     @Test
-    @DisplayName("Flyway migration created the incomes table with the intended constraints")
+    @DisplayName("Flyway migration created the incomes table with category_id FK and constraints")
     void migrationCreatedSchema() {
         Integer columns = jdbcTemplate.queryForObject("""
                 SELECT count(*) FROM information_schema.columns
                 WHERE table_name = 'incomes'
-                  AND column_name IN ('id','user_id','amount','created_at')
+                  AND column_name IN ('id','user_id','category_id','amount','created_at')
                 """, Integer.class);
-        assertThat(columns).isEqualTo(4);
+        assertThat(columns).isEqualTo(5);
 
         Integer check = jdbcTemplate.queryForObject("""
                 SELECT count(*) FROM information_schema.table_constraints
                 WHERE table_name = 'incomes' AND constraint_name = 'chk_income_amount'
                 """, Integer.class);
         assertThat(check).isEqualTo(1);
+
+        Integer fk = jdbcTemplate.queryForObject("""
+                SELECT count(*) FROM information_schema.table_constraints
+                WHERE table_name = 'incomes' AND constraint_name = 'fk_incomes_category'
+                """, Integer.class);
+        assertThat(fk).isEqualTo(1);
     }
 
     @Test
@@ -131,7 +161,7 @@ class IncomeApiIntegrationTest {
         JsonNode json = objectMapper.readTree(result.getResponse().getContentAsString());
         List<String> fieldNames = new java.util.ArrayList<>();
         json.fieldNames().forEachRemaining(fieldNames::add);
-        assertThat(fieldNames).containsExactly("id", "amount", "createdAt");
+        assertThat(fieldNames).containsExactly("id", "amount", "categoryId", "categoryName", "createdAt");
 
         Income persisted = incomeRepository.findById(json.get("id").asLong()).orElseThrow();
         incomeIdsToClean.add(persisted.getId());
@@ -139,6 +169,43 @@ class IncomeApiIntegrationTest {
         // Ownership came from the principal: the injected userId was ignored.
         assertThat(persisted.getUser().getId()).isEqualTo(owner.getId());
         assertThat(persisted.getCreatedAt()).isNotNull();
+        assertThat(persisted.getCategory()).isNull();
+    }
+
+    @Test
+    @DisplayName("income with category → categoryId and categoryName in response")
+    void createsIncomeWithCategory() throws Exception {
+        User owner = createUser("catowner" + System.nanoTime() + "@test.com");
+        Category category = createCategory(owner, "Salary", "INCOME");
+
+        String body = objectMapper.writeValueAsString(java.util.Map.of(
+                "amount", new BigDecimal("5000.00"),
+                "categoryId", category.getId()));
+
+        MvcResult result = postIncome(bearer(owner), body);
+        assertThat(result.getResponse().getStatus()).isEqualTo(201);
+
+        JsonNode json = objectMapper.readTree(result.getResponse().getContentAsString());
+        assertThat(json.get("categoryId").asLong()).isEqualTo(category.getId());
+        assertThat(json.get("categoryName").asText()).isEqualTo("Salary");
+
+        Income persisted = incomeRepository.findById(json.get("id").asLong()).orElseThrow();
+        incomeIdsToClean.add(persisted.getId());
+        assertThat(persisted.getCategory().getId()).isEqualTo(category.getId());
+    }
+
+    @Test
+    @DisplayName("income with category belonging to another user → 404")
+    void rejectsOtherUsersCategory() throws Exception {
+        User owner = createUser("owner" + System.nanoTime() + "@test.com");
+        User other = createUser("other" + System.nanoTime() + "@test.com");
+        Category otherCategory = createCategory(other, "Their Category", "INCOME");
+
+        String body = objectMapper.writeValueAsString(java.util.Map.of(
+                "amount", new BigDecimal("100.00"),
+                "categoryId", otherCategory.getId()));
+
+        assertThat(postIncome(bearer(owner), body).getResponse().getStatus()).isEqualTo(404);
     }
 
     @Test
@@ -229,5 +296,102 @@ class IncomeApiIntegrationTest {
         incomeIdsToClean.add(a.get("id").asLong());
         incomeIdsToClean.add(b.get("id").asLong());
         assertThat(incomeRepository.countByUser_Id(owner.getId())).isEqualTo(2);
+    }
+
+    @Test
+    @DisplayName("update income → 200, amount and category changed")
+    void updateIncome() throws Exception {
+        User owner = createUser("update" + System.nanoTime() + "@test.com");
+        Category category1 = createCategory(owner, "Salary", "INCOME");
+        Category category2 = createCategory(owner, "Bonus", "INCOME");
+        String token = bearer(owner);
+
+        MvcResult create = postIncome(token, "{\"amount\":10.00,\"categoryId\":" + category1.getId() + "}");
+        Long id = objectMapper.readTree(create.getResponse().getContentAsString()).get("id").asLong();
+        incomeIdsToClean.add(id);
+
+        MvcResult result = mockMvc.perform(put("/api/v1/incomes/" + id)
+                        .header(HttpHeaders.AUTHORIZATION, token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":25.00,\"categoryId\":" + category2.getId() + "}"))
+                .andReturn();
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+
+        JsonNode json = objectMapper.readTree(result.getResponse().getContentAsString());
+        assertThat(json.get("amount").asDouble()).isEqualTo(25.0);
+        assertThat(json.get("categoryId").asLong()).isEqualTo(category2.getId());
+    }
+
+    @Test
+    @DisplayName("patch income → 200, only amount changed")
+    void patchIncome() throws Exception {
+        User owner = createUser("patch" + System.nanoTime() + "@test.com");
+        Category category = createCategory(owner, "Salary", "INCOME");
+        String token = bearer(owner);
+
+        MvcResult create = postIncome(token, "{\"amount\":10.00,\"categoryId\":" + category.getId() + "}");
+        Long id = objectMapper.readTree(create.getResponse().getContentAsString()).get("id").asLong();
+        incomeIdsToClean.add(id);
+
+        MvcResult result = mockMvc.perform(patch("/api/v1/incomes/" + id)
+                        .header(HttpHeaders.AUTHORIZATION, token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":15.00}"))
+                .andReturn();
+        assertThat(result.getResponse().getStatus()).isEqualTo(200);
+
+        JsonNode json = objectMapper.readTree(result.getResponse().getContentAsString());
+        assertThat(json.get("amount").asDouble()).isEqualTo(15.0);
+        assertThat(json.get("categoryId").asLong()).isEqualTo(category.getId());
+    }
+
+    @Test
+    @DisplayName("user cannot update another user's income → 404")
+    void rejectsUpdateOtherUsersIncome() throws Exception {
+        User owner = createUser("owner" + System.nanoTime() + "@test.com");
+        User other = createUser("other" + System.nanoTime() + "@test.com");
+        String token = bearer(owner);
+
+        MvcResult create = postIncome(token, "{\"amount\":10.00}");
+        Long id = objectMapper.readTree(create.getResponse().getContentAsString()).get("id").asLong();
+        incomeIdsToClean.add(id);
+
+        assertThat(mockMvc.perform(put("/api/v1/incomes/" + id)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(other))
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"amount\":999.00}"))
+                .andReturn().getResponse().getStatus()).isEqualTo(404);
+    }
+
+    @Test
+    @DisplayName("user cannot delete another user's income → 404")
+    void rejectsDeleteOtherUsersIncome() throws Exception {
+        User owner = createUser("owner" + System.nanoTime() + "@test.com");
+        User other = createUser("other" + System.nanoTime() + "@test.com");
+        String token = bearer(owner);
+
+        MvcResult create = postIncome(token, "{\"amount\":10.00}");
+        Long id = objectMapper.readTree(create.getResponse().getContentAsString()).get("id").asLong();
+        incomeIdsToClean.add(id);
+
+        assertThat(mockMvc.perform(delete("/api/v1/incomes/" + id)
+                        .header(HttpHeaders.AUTHORIZATION, bearer(other)))
+                .andReturn().getResponse().getStatus()).isEqualTo(404);
+    }
+
+    @Test
+    @DisplayName("delete income → 204")
+    void deleteIncome() throws Exception {
+        User owner = createUser("delete" + System.nanoTime() + "@test.com");
+        String token = bearer(owner);
+
+        MvcResult create = postIncome(token, "{\"amount\":10.00}");
+        Long id = objectMapper.readTree(create.getResponse().getContentAsString()).get("id").asLong();
+
+        assertThat(mockMvc.perform(delete("/api/v1/incomes/" + id)
+                        .header(HttpHeaders.AUTHORIZATION, token))
+                .andReturn().getResponse().getStatus()).isEqualTo(204);
+
+        assertThat(incomeRepository.findById(id)).isEmpty();
     }
 }
